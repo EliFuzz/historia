@@ -187,6 +187,7 @@ fn with_ds_reload(f: impl FnOnce(&DataSource)) {
             f(&ds);
         }
     });
+    super::card_preview::clear_thumbs();
     CV.with(|c| {
         if let Some(cv) = c.borrow().clone() {
             cv.reloadData();

@@ -88,6 +88,10 @@ fn set_file_icon(view: &NSView, path: &str) {
     }
 }
 
+pub fn clear_thumbs() {
+    THUMBS.with(|c| c.borrow_mut().clear());
+}
+
 fn get_thumb(item: &ClipboardItem) -> Option<*mut AnyObject> {
     let cached = THUMBS.with(|c| {
         c.borrow()
