@@ -58,9 +58,6 @@ pub fn load_blob_data(path: &str) -> Option<(String, Vec<u8>)> {
     ))
 }
 
-pub fn blobs_dir() -> PathBuf {
-    super::settings::exe_dir().join("blobs")
-}
 fn data_path() -> PathBuf {
     super::settings::exe_dir().join("clipboard.jsonl")
 }
@@ -147,7 +144,7 @@ impl DiskStore {
         self.next_id += 1;
         let blob = image_data.map(|(tn, data)| {
             let ext = tn.rsplit('.').next().unwrap_or("bin");
-            let dir = blobs_dir();
+            let dir = self.blobs_dir();
             let _ = fs::create_dir_all(&dir);
             let p = dir.join(format!("pb_{id}.{ext}"));
             let _ = fs::write(&p, data);
@@ -206,11 +203,24 @@ impl DiskStore {
     }
 
     fn clear(&mut self) {
-        let _ = fs::remove_dir_all(blobs_dir());
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&self.path)
+        else {
+            return;
+        };
+        let _ = fs::remove_dir_all(self.blobs_dir());
         self.index.clear();
         self.deleted.clear();
         self.active.clear();
-        self.file = File::create(&self.path).ok();
+        self.file = Some(file);
+    }
+
+    fn blobs_dir(&self) -> PathBuf {
+        self.path.with_file_name("blobs")
     }
 
     fn enforce_limits(&mut self, max_items: usize, max_age: Option<u64>) {
