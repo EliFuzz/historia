@@ -1,21 +1,27 @@
-use std::cell::RefCell;
-use std::collections::VecDeque;
-use std::ffi::c_void;
+use std::cell::OnceCell;
 
+use block2::RcBlock;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2_app_kit::{NSColor, NSView};
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
+use objc2_foundation::{MainThreadMarker, NSOperationQueue, NSPoint, NSRect, NSSize};
 
 use crate::hud::state::{ClipboardItem, ItemKind};
 use crate::platform::macos::objc_utils::{self, rgba};
 
-const MAX_THUMBS: usize = 64;
-const THUMB_MAX: f64 = 128.0;
+const THUMB_MAX: f64 = 32.0;
 
 thread_local! {
-    static THUMBS: RefCell<VecDeque<(usize, *mut AnyObject)>> = const { RefCell::new(VecDeque::new()) };
+    static THUMB_QUEUE: OnceCell<Retained<NSOperationQueue>> = const { OnceCell::new() };
+}
+
+pub fn cancel_thumbnails() {
+    THUMB_QUEUE.with(|queue| {
+        if let Some(queue) = queue.get() {
+            queue.cancelAllOperations();
+        }
+    });
 }
 
 pub fn create_image_view(mtm: MainThreadMarker) -> Retained<NSView> {
@@ -34,7 +40,7 @@ pub fn create_image_view(mtm: MainThreadMarker) -> Retained<NSView> {
         let _: () = msg_send![inst, setImageScaling: 3_usize];
         let _: () = msg_send![inst, setImageAlignment: 0_usize];
         let _: () = msg_send![inst, setHidden: true];
-        Retained::retain(inst)
+        Retained::from_raw(inst)
             .map(|r| Retained::cast_unchecked(r))
             .unwrap_or_else(fallback)
     }
@@ -44,11 +50,7 @@ pub fn configure_preview(view: &NSView, item: &ClipboardItem) {
     match &item.kind {
         ItemKind::Color(hex) => set_color(view, hex),
         ItemKind::Image => {
-            if let Some(t) = get_thumb(item) {
-                unsafe {
-                    let _: () = msg_send![view, setImage: t];
-                }
-            }
+            render_async(view, item);
         }
         ItemKind::Text => {}
         _ => set_file_icon(view, &item.content),
@@ -61,16 +63,16 @@ fn set_color(view: &NSView, hex: &str) {
         let sz: NSSize = msg_send![view, frame];
         let sz = NSSize::new(sz.width, sz.height);
         let alloc: *mut AnyObject = msg_send![AnyClass::get(c"NSImage").unwrap(), alloc];
-        let img: *mut AnyObject = msg_send![alloc, initWithSize: sz];
-        if img.is_null() {
+        let raw: *mut AnyObject = msg_send![alloc, initWithSize: sz];
+        let Some(img) = Retained::from_raw(raw) else {
             return;
-        }
-        let _: () = msg_send![img, lockFocus];
+        };
+        let _: () = msg_send![&*img, lockFocus];
         let _: () = msg_send![&*color, set];
         let bp: *mut AnyObject = msg_send![AnyClass::get(c"NSBezierPath").unwrap(), bezierPathWithRect: NSRect::new(NSPoint::ZERO, sz)];
         let _: () = msg_send![bp, fill];
-        let _: () = msg_send![img, unlockFocus];
-        let _: () = msg_send![view, setImage: img];
+        let _: () = msg_send![&*img, unlockFocus];
+        let _: () = msg_send![view, setImage: &*img];
     }
 }
 
@@ -88,64 +90,54 @@ fn set_file_icon(view: &NSView, path: &str) {
     }
 }
 
-pub fn clear_thumbs() {
-    THUMBS.with(|c| c.borrow_mut().clear());
-}
-
-fn get_thumb(item: &ClipboardItem) -> Option<*mut AnyObject> {
-    let cached = THUMBS.with(|c| {
-        c.borrow()
-            .iter()
-            .find(|(id, _)| *id == item.id)
-            .map(|(_, img)| *img)
+fn render_async(view: &NSView, item: &ClipboardItem) {
+    let path = item.blob_path.as_ref().unwrap_or(&item.content).clone();
+    let view = unsafe { Retained::retain(view as *const NSView as *mut NSView) }.unwrap();
+    let queue = THUMB_QUEUE.with(|queue| {
+        queue
+            .get_or_init(|| {
+                let queue = NSOperationQueue::new();
+                queue.setMaxConcurrentOperationCount(3);
+                queue
+            })
+            .clone()
     });
-    if cached.is_some() {
-        return cached;
-    }
-    let src = load_source(item)?;
-    let thumb = scale(src);
-    THUMBS.with(|c| {
-        let mut q = c.borrow_mut();
-        q.push_back((item.id, thumb));
-        while q.len() > MAX_THUMBS {
-            q.pop_front();
-        }
-    });
-    Some(thumb)
-}
-
-fn load_source(item: &ClipboardItem) -> Option<*mut AnyObject> {
-    unsafe {
-        if let Some(ref blob) = item.blob_path {
-            let data = std::fs::read(blob).ok()?;
-            let ns: *mut AnyObject = msg_send![AnyClass::get(c"NSData").unwrap(), dataWithBytes: data.as_ptr() as *const c_void, length: data.len()];
-            if ns.is_null() {
-                return None;
+    let operation = RcBlock::new(move || {
+        let image = objc2::rc::autoreleasepool(|_| load_thumbnail(&path));
+        let view = view.clone();
+        let completion = RcBlock::new(move || {
+            let Some(image) = image.as_ref() else { return };
+            unsafe {
+                let _: () = msg_send![&*view, setImage: &**image];
             }
-            let alloc: *mut AnyObject = msg_send![AnyClass::get(c"NSImage").unwrap(), alloc];
-            let img: *mut AnyObject = msg_send![alloc, initWithData: ns];
-            return if img.is_null() { None } else { Some(img) };
+        });
+        unsafe {
+            NSOperationQueue::mainQueue().addOperationWithBlock(&completion);
         }
-        let ns = objc2_foundation::NSString::from_str(&item.content);
-        let alloc: *mut AnyObject = msg_send![AnyClass::get(c"NSImage").unwrap(), alloc];
-        let img: *mut AnyObject = msg_send![alloc, initWithContentsOfFile: &*ns];
-        if img.is_null() { None } else { Some(img) }
+    });
+    unsafe {
+        queue.addOperationWithBlock(&operation);
     }
 }
 
-fn scale(src: *mut AnyObject) -> *mut AnyObject {
+fn load_thumbnail(path: &str) -> Option<Retained<AnyObject>> {
+    let bytes = std::fs::read(path).ok()?;
     unsafe {
+        let data: *mut AnyObject = msg_send![AnyClass::get(c"NSData").unwrap(), dataWithBytes: bytes.as_ptr(), length: bytes.len()];
+        let raw: *mut AnyObject = msg_send![AnyClass::get(c"NSImage").unwrap(), alloc];
+        let src: Retained<AnyObject> = Retained::from_raw(msg_send![raw, initWithData: data])?;
         let ss: NSSize = msg_send![&*src, size];
         let s = (THUMB_MAX / ss.width.max(1.0))
             .min(THUMB_MAX / ss.height.max(1.0))
             .min(1.0);
         let ts = NSSize::new(ss.width * s, ss.height * s);
         let alloc: *mut AnyObject = msg_send![AnyClass::get(c"NSImage").unwrap(), alloc];
-        let t: *mut AnyObject = msg_send![alloc, initWithSize: ts];
-        let _: () = msg_send![t, lockFocus];
-        let _: () = msg_send![src, drawInRect: NSRect::new(NSPoint::ZERO, ts)];
-        let _: () = msg_send![t, unlockFocus];
-        t
+        let raw: *mut AnyObject = msg_send![alloc, initWithSize: ts];
+        let thumb = Retained::from_raw(raw)?;
+        let _: () = msg_send![&*thumb, lockFocus];
+        let _: () = msg_send![&*src, drawInRect: NSRect::new(NSPoint::ZERO, ts)];
+        let _: () = msg_send![&*thumb, unlockFocus];
+        Some(thumb)
     }
 }
 

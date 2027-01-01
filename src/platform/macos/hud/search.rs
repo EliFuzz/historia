@@ -13,7 +13,12 @@ const SEARCH_H: f64 = 28.0;
 const BAR_PAD: f64 = 8.0;
 const BTN_SIZE: f64 = 28.0;
 
-pub fn create_top_bar(mtm: MainThreadMarker, width: f64, y: f64) -> Retained<NSView> {
+pub fn create_top_bar(
+    mtm: MainThreadMarker,
+    width: f64,
+    y: f64,
+    delegate: &super::controller::SearchDelegate,
+) -> (Retained<NSView>, Retained<NSTextField>) {
     let bar = view_with_frame(
         mtm,
         NSRect::new(
@@ -21,21 +26,24 @@ pub fn create_top_bar(mtm: MainThreadMarker, width: f64, y: f64) -> Retained<NSV
             NSSize::new(width, SEARCH_H + BAR_PAD * 2.0),
         ),
     );
-    let (sc, sf) = search_field(mtm, width);
+    let (sc, sf) = search_field(mtm, width, delegate);
     let del = toolbar_btn(mtm, width, 2, "trash", 13.0, c"deleteAllItems:");
     let set = toolbar_btn(mtm, width, 1, "gearshape", 14.0, c"showSettingsMenu:");
-    super::controller::set_search_field(sf);
     bar.addSubview(&sc);
     bar.addSubview(&del);
     bar.addSubview(&set);
-    bar
+    (bar, sf)
 }
 
 pub fn top_bar_height() -> f64 {
     SEARCH_H + BAR_PAD * 2.0
 }
 
-fn search_field(mtm: MainThreadMarker, w: f64) -> (Retained<NSView>, Retained<NSTextField>) {
+fn search_field(
+    mtm: MainThreadMarker,
+    w: f64,
+    delegate: &super::controller::SearchDelegate,
+) -> (Retained<NSView>, Retained<NSTextField>) {
     let fw = w - BAR_PAD * 3.0 - BTN_SIZE * 2.0 - BAR_PAD;
     let c = view_with_frame(
         mtm,
@@ -62,10 +70,8 @@ fn search_field(mtm: MainThreadMarker, w: f64) -> (Retained<NSView>, Retained<NS
         let _: () = msg_send![&tf, setContentType: null];
     }
     set_placeholder(&tf);
-    if let Some(d) = super::controller::search_delegate_ref() {
-        unsafe {
-            let _: () = msg_send![&tf, setDelegate: &*d];
-        }
+    unsafe {
+        let _: () = msg_send![&tf, setDelegate: delegate];
     }
     c.addSubview(&tf);
     (c, tf)

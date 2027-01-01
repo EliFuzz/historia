@@ -13,7 +13,7 @@ use objc2_foundation::{
 };
 
 use super::card::CardItem;
-use crate::hud::state::{ClipboardItem, ItemKind, VISIBLE_CARD_COUNT};
+use crate::hud::state::{ClipboardItem, VISIBLE_CARD_COUNT};
 
 const GAP: f64 = 6.0;
 const PAD: f64 = 4.0;
@@ -73,38 +73,12 @@ impl DataSource {
         crate::hud::persistence::read_item(*f.get(di)?)
     }
 
-    pub fn remove_item_by_id(&self, id: usize) {
-        crate::hud::persistence::remove_by_id(id);
-        self.refresh();
-    }
-
-    pub fn remove_all(&self) {
-        crate::hud::persistence::clear();
-        self.refresh();
-    }
     pub fn set_filter(&self, q: &str) {
         *self.ivars().filter.borrow_mut() = q.to_owned();
         self.refresh();
     }
 
-    pub fn add_item(
-        &self,
-        content: String,
-        app_name: String,
-        kind: ItemKind,
-        img: Option<(String, Vec<u8>)>,
-    ) {
-        let r = img.as_ref().map(|(t, d)| (t.as_str(), d.as_slice()));
-        crate::hud::persistence::add_item(content, app_name, kind, r);
-        self.refresh();
-    }
-
-    pub fn enforce_limits(&self, max: usize, age: Option<u64>) {
-        crate::hud::persistence::enforce_limits(max, age);
-        self.refresh();
-    }
-
-    fn refresh(&self) {
+    pub fn refresh(&self) {
         let q = self.ivars().filter.borrow().to_lowercase();
         *self.ivars().filtered.borrow_mut() = if q.is_empty() {
             crate::hud::persistence::active_indices()

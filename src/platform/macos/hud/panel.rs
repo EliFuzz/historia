@@ -2,7 +2,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSCollectionView, NSColor, NSPanel, NSResponder,
+    NSBackingStoreType, NSCollectionView, NSColor, NSPanel, NSResponder, NSTextField,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
@@ -29,10 +29,12 @@ define_class!(
 
 pub fn create_hud_panel(
     mtm: MainThreadMarker,
+    search_delegate: &super::controller::SearchDelegate,
 ) -> (
     Retained<NSPanel>,
     Retained<super::collection::DataSource>,
     Retained<NSCollectionView>,
+    Retained<NSTextField>,
 ) {
     let info = active_display_info(mtm);
     let sz = panel_size(&info);
@@ -50,13 +52,14 @@ pub fn create_hud_panel(
     let cv = panel.contentView().expect("content view");
     cv.addSubview(&glass_bg(mtm, cv.frame()));
     let ch = card_height(info.width);
-    cv.addSubview(&create_top_bar(mtm, info.width, PAD + ch + PAD));
+    let (top_bar, search_field) = create_top_bar(mtm, info.width, PAD + ch + PAD, search_delegate);
+    cv.addSubview(&top_bar);
     let (sv, ds, colv) = create_scroll_view(
         mtm,
         NSRect::new(NSPoint::ZERO, NSSize::new(info.width, ch + PAD * 2.0)),
     );
     cv.addSubview(&sv);
-    (panel, ds, colv)
+    (panel, ds, colv, search_field)
 }
 
 pub fn reposition_panel(panel: &NSPanel, mtm: MainThreadMarker) {
@@ -111,7 +114,7 @@ fn glass_bg(mtm: MainThreadMarker, frame: NSRect) -> Retained<objc2_app_kit::NSV
             if !inst.is_null() {
                 let _: () = msg_send![inst, setAutoresizingMask: resize];
                 objc_utils::set_dark_appearance(inst);
-                if let Some(r) = Retained::retain(inst) {
+                if let Some(r) = Retained::from_raw(inst) {
                     return Retained::cast_unchecked(r);
                 }
             }

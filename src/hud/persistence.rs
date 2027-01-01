@@ -1,10 +1,9 @@
 use super::state::{ClipboardItem, ItemKind, now_unix};
-use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 const COMPACTION_THRESHOLD: usize = 64;
@@ -21,7 +20,10 @@ pub fn active_indices() -> Vec<usize> {
     })
 }
 pub fn read_item(idx: usize) -> Option<ClipboardItem> {
-    STORE.with(|s| s.borrow().as_ref().and_then(|st| st.read_at(idx)))
+    STORE.with(|s| s.borrow_mut().as_mut().and_then(|st| st.read_at(idx)))
+}
+pub fn id_at(idx: usize) -> Option<usize> {
+    STORE.with(|s| s.borrow().as_ref().and_then(|st| st.id_at(idx)))
 }
 pub fn add_item(
     content: String,
@@ -42,8 +44,8 @@ pub fn enforce_limits(max_items: usize, max_age_secs: Option<u64>) {
 }
 pub fn search(query: &str) -> Vec<usize> {
     STORE.with(|s| {
-        s.borrow()
-            .as_ref()
+        s.borrow_mut()
+            .as_mut()
             .map_or(Vec::new(), |st| st.search(query))
     })
 }
@@ -79,6 +81,7 @@ struct Entry {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     blob: Option<String>,
 }
+#[derive(Clone, Copy)]
 struct Meta {
     id: u32,
     offset: u64,
@@ -87,34 +90,31 @@ struct Meta {
 }
 struct DiskStore {
     path: PathBuf,
+    file: Option<File>,
     index: Vec<Meta>,
     deleted: HashSet<u32>,
     pub active: Vec<usize>,
     next_id: u32,
-    mmap: Option<Mmap>,
 }
 
 impl DiskStore {
     fn open(path: PathBuf) -> Self {
-        let (index, mmap, next_id) = scan(&path);
+        let (index, next_id) = scan(&path);
         let mut s = Self {
-            path,
+            path: path.clone(),
+            file: File::open(&path).ok(),
             index,
             deleted: HashSet::new(),
             active: Vec::new(),
             next_id,
-            mmap,
         };
         s.rebuild_active();
         s
     }
 
-    fn read_at(&self, idx: usize) -> Option<ClipboardItem> {
-        let m = self
-            .index
-            .get(idx)
-            .filter(|m| !self.deleted.contains(&m.id))?;
-        let e: Entry = serde_json::from_slice(self.line(m)?).ok()?;
+    fn read_at(&mut self, idx: usize) -> Option<ClipboardItem> {
+        let m = *self.meta_at(idx)?;
+        let e: Entry = serde_json::from_slice(&self.line(&m)?).ok()?;
         Some(ClipboardItem {
             id: m.id as usize,
             content: e.content,
@@ -123,6 +123,16 @@ impl DiskStore {
             kind: ItemKind::deserialize(&e.kind),
             blob_path: e.blob,
         })
+    }
+
+    fn id_at(&self, idx: usize) -> Option<usize> {
+        Some(self.meta_at(idx)?.id as usize)
+    }
+
+    fn meta_at(&self, idx: usize) -> Option<&Meta> {
+        self.index
+            .get(idx)
+            .filter(|m| !self.deleted.contains(&m.id))
     }
 
     fn add(
@@ -152,7 +162,6 @@ impl DiskStore {
         }) else {
             return;
         };
-        self.mmap = None;
         let Ok(mut f) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -171,7 +180,9 @@ impl DiskStore {
             len: json.len() as u32,
             captured_at: ts,
         });
-        self.refresh_mmap();
+        if self.file.is_none() {
+            self.file = File::open(&self.path).ok();
+        }
         self.rebuild_active();
         if deduped {
             self.compact();
@@ -179,10 +190,10 @@ impl DiskStore {
     }
 
     fn remove(&mut self, id: u32) {
-        if let Some(m) = self.index.iter().find(|m| m.id == id) {
+        if let Some(m) = self.index.iter().find(|m| m.id == id).copied() {
             if let Some(e) = self
-                .line(m)
-                .and_then(|l| serde_json::from_slice::<Entry>(l).ok())
+                .line(&m)
+                .and_then(|l| serde_json::from_slice::<Entry>(&l).ok())
             {
                 if let Some(ref p) = e.blob {
                     let _ = fs::remove_file(p);
@@ -199,8 +210,7 @@ impl DiskStore {
         self.index.clear();
         self.deleted.clear();
         self.active.clear();
-        self.mmap = None;
-        let _ = File::create(&self.path);
+        self.file = File::create(&self.path).ok();
     }
 
     fn enforce_limits(&mut self, max_items: usize, max_age: Option<u64>) {
@@ -229,43 +239,44 @@ impl DiskStore {
         }
     }
 
-    fn search(&self, query: &str) -> Vec<usize> {
+    fn search(&mut self, query: &str) -> Vec<usize> {
         let ql = query.to_lowercase();
         let qb = ql.as_bytes();
-        let Some(ref mmap) = self.mmap else {
-            return Vec::new();
-        };
-        self.active
-            .iter()
-            .filter_map(|&i| {
-                let line = self.line_in(mmap, &self.index[i])?;
-                if !ci_contains(line, qb) {
-                    return None;
-                }
-                serde_json::from_slice::<Entry>(line)
-                    .ok()
-                    .filter(|e| e.content.to_lowercase().contains(&ql))
-                    .map(|_| i)
-            })
-            .collect()
+        let mut hits = Vec::new();
+        for k in 0..self.active.len() {
+            let i = self.active[k];
+            let m = self.index[i];
+            let Some(line) = self.line(&m) else {
+                continue;
+            };
+            if !ci_contains(&line, qb) {
+                continue;
+            }
+            if serde_json::from_slice::<Entry>(&line)
+                .ok()
+                .is_some_and(|e| e.content.to_lowercase().contains(&ql))
+            {
+                hits.push(i);
+            }
+        }
+        hits
     }
 
     fn dedup(&mut self, content: &str) -> bool {
-        let mmap = match self.mmap.as_ref() {
-            Some(m) => m,
-            None => return false,
-        };
-        let ids: Vec<u32> = self
-            .index
-            .iter()
-            .filter(|m| !self.deleted.contains(&m.id))
-            .filter_map(|m| {
-                self.line_in(mmap, m)
-                    .and_then(|l| serde_json::from_slice::<Entry>(l).ok())
-                    .filter(|e| e.content == content)
-                    .map(|_| m.id)
-            })
-            .collect();
+        let mut ids = Vec::new();
+        for i in 0..self.index.len() {
+            let m = self.index[i];
+            if self.deleted.contains(&m.id) {
+                continue;
+            }
+            if self
+                .line(&m)
+                .and_then(|l| serde_json::from_slice::<Entry>(&l).ok())
+                .is_some_and(|e| e.content == content)
+            {
+                ids.push(m.id);
+            }
+        }
         let d = !ids.is_empty();
         ids.into_iter().for_each(|id| {
             self.deleted.insert(id);
@@ -285,19 +296,12 @@ impl DiskStore {
         self.active = a;
     }
 
-    fn refresh_mmap(&mut self) {
-        self.mmap = File::open(&self.path)
-            .ok()
-            .filter(|f| f.metadata().is_ok_and(|m| m.len() > 0))
-            .and_then(|f| unsafe { Mmap::map(&f).ok() });
-    }
-
-    fn line(&self, m: &Meta) -> Option<&[u8]> {
-        self.mmap.as_ref().and_then(|mm| self.line_in(mm, m))
-    }
-    fn line_in<'a>(&self, mmap: &'a Mmap, m: &Meta) -> Option<&'a [u8]> {
-        let (s, n) = (m.offset as usize, m.len as usize);
-        (s + n <= mmap.len()).then_some(&mmap[s..s + n])
+    fn line(&mut self, m: &Meta) -> Option<Vec<u8>> {
+        let file = self.file.as_mut()?;
+        let mut buf = vec![0; m.len as usize];
+        file.seek(SeekFrom::Start(m.offset)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+        Some(buf)
     }
 
     fn maybe_compact(&mut self) {
@@ -308,67 +312,76 @@ impl DiskStore {
     }
 
     fn compact(&mut self) {
-        let Some(ref mmap) = self.mmap else { return };
+        if self.file.is_none() {
+            return;
+        }
         let tmp = self.path.with_extension("jsonl.tmp");
         let Ok(mut f) = File::create(&tmp) else {
             return;
         };
-        let mut blobs = Vec::new();
-        for m in &self.index {
-            let Some(line) = self.line_in(mmap, m) else {
+        for i in 0..self.index.len() {
+            let m = self.index[i];
+            let Some(line) = self.line(&m) else {
                 continue;
             };
             if self.deleted.contains(&m.id) {
-                if let Ok(e) = serde_json::from_slice::<Entry>(line) {
-                    blobs.extend(e.blob);
+                if let Ok(e) = serde_json::from_slice::<Entry>(&line) {
+                    if let Some(path) = e.blob {
+                        let _ = fs::remove_file(path);
+                    }
                 }
                 continue;
             }
-            if f.write_all(line).is_err() || f.write_all(b"\n").is_err() {
+            if f.write_all(&line).is_err() || f.write_all(b"\n").is_err() {
                 let _ = fs::remove_file(&tmp);
                 return;
             }
         }
         drop(f);
-        self.mmap = None;
+        self.file = None;
         if fs::rename(&tmp, &self.path).is_err() {
+            self.file = File::open(&self.path).ok();
             let _ = fs::remove_file(&tmp);
             return;
         }
-        blobs.iter().for_each(|p| {
-            let _ = fs::remove_file(p);
-        });
-        let (index, mm, next_id) = scan(&self.path);
-        (self.index, self.mmap, self.next_id) = (index, mm, next_id);
+        let (index, next_id) = scan(&self.path);
+        self.file = File::open(&self.path).ok();
+        (self.index, self.next_id) = (index, next_id);
         self.deleted.clear();
         self.rebuild_active();
     }
 }
 
-fn scan(path: &PathBuf) -> (Vec<Meta>, Option<Mmap>, u32) {
-    let Some(mmap) = File::open(path)
-        .ok()
-        .filter(|f| f.metadata().map_or(false, |m| m.len() > 0))
-        .and_then(|f| unsafe { Mmap::map(&f).ok() })
-    else {
-        return (Vec::new(), None, 0);
+fn scan(path: &PathBuf) -> (Vec<Meta>, u32) {
+    let Ok(file) = File::open(path) else {
+        return (Vec::new(), 0);
     };
-    let base = mmap.as_ptr() as usize;
+    let mut reader = BufReader::new(file);
     let mut entries = Vec::new();
+    let mut buf = Vec::new();
+    let mut offset = 0u64;
     let mut nid = 0u32;
-    for line in mmap.split(|&b| b == b'\n') {
-        if line.is_empty() || !line.contains(&b'{') {
-            continue;
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
         }
-        entries.push(Meta {
-            id: nid,
-            offset: (line.as_ptr() as usize - base) as u64,
-            len: line.len() as u32,
-            captured_at: extract_ts(line),
-        });
-        nid += 1;
+        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        if !line.is_empty() && line.contains(&b'{') {
+            entries.push(Meta {
+                id: nid,
+                offset,
+                len: line.len() as u32,
+                captured_at: extract_ts(line),
+            });
+            nid += 1;
+        }
+        offset += n as u64;
     }
-    (entries, Some(mmap), nid)
+    (entries, nid)
 }
 
 fn extract_ts(line: &[u8]) -> u64 {

@@ -7,20 +7,14 @@ const REPO_OWNER: &str = "EliFuzz";
 const REPO_NAME: &str = "historia";
 const CHECK_INTERVAL: Duration = Duration::from_secs(86400);
 
-pub enum Msg {
-    UpdateAvailable(String),
-}
-
-pub fn start(tx: std::sync::mpsc::Sender<Msg>) {
-    std::thread::spawn(move || {
-        loop {
-            if let Some(version) = fetch_latest_version() {
-                if bump_is_greater(CURRENT_VERSION, &version).unwrap_or(false) {
-                    tx.send(Msg::UpdateAvailable(version)).ok();
-                }
+pub fn start() {
+    std::thread::spawn(|| loop {
+        if let Some(version) = fetch_latest_version() {
+            if bump_is_greater(CURRENT_VERSION, &version).unwrap_or(false) {
+                eprintln!("historia v{CURRENT_VERSION} → v{version} available")
             }
-            std::thread::sleep(CHECK_INTERVAL);
         }
+        std::thread::sleep(CHECK_INTERVAL);
     });
 }
 

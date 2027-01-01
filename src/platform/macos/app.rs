@@ -6,8 +6,7 @@ use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate};
 use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol};
 
-use super::hud::{clipboard, controller, events, panel};
-use super::setup_observers;
+use super::hud::{clipboard, controller, events};
 
 struct AppIvars {
     _tokens: OnceCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
@@ -35,11 +34,10 @@ define_class!(
         fn launched(&self, _: &NSNotification) {
             let mtm = self.mtm();
             controller::init_targets(mtm);
-            let (p, ds, cv) = panel::create_hud_panel(mtm);
-            controller::init(p, ds, cv);
-            let mut tokens = setup_observers();
-            tokens.extend(events::setup_event_monitors());
-            self.ivars()._tokens.set(tokens).ok();
+            self.ivars()
+                ._tokens
+                .set(events::setup_event_monitors())
+                .ok();
             self.ivars()
                 ._monitor
                 .set(clipboard::start_monitoring(mtm))

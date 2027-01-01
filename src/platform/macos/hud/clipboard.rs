@@ -22,14 +22,14 @@ define_class!(
     impl ClipboardMonitor {
         #[unsafe(method(tick:))]
         fn tick(&self, _: &AnyObject) {
-            unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let pb = pasteboard();
                 let count: i64 = msg_send![pb, changeCount];
                 if count == self.ivars().change_count.get() { return; }
                 self.ivars().change_count.set(count);
                 if super::controller::should_skip_capture() { return; }
                 capture(pb);
-            }
+            });
         }
     }
 );
@@ -47,11 +47,14 @@ impl ClipboardMonitor {
 pub fn start_monitoring(mtm: MainThreadMarker) -> Retained<ClipboardMonitor> {
     let m = ClipboardMonitor::new(mtm);
     unsafe {
-        let _: *mut AnyObject = msg_send![
+        let timer: *mut AnyObject = msg_send![
             AnyClass::get(c"NSTimer").unwrap(),
             scheduledTimerWithTimeInterval: 0.5_f64, target: &*m,
             selector: Sel::register(c"tick:"), userInfo: std::ptr::null::<AnyObject>(), repeats: true
         ];
+        if !timer.is_null() {
+            let _: () = msg_send![timer, setTolerance: 0.25_f64];
+        }
     }
     m
 }
@@ -121,7 +124,7 @@ unsafe fn capture_image(pb: *mut AnyObject, has_png: bool, app: &str) {
         if ptr.is_null() {
             return;
         }
-        let bytes = std::slice::from_raw_parts(ptr as *const u8, len).to_vec();
+        let bytes = std::slice::from_raw_parts(ptr as *const u8, len);
         super::controller::add_clipboard_item(
             format!("Image ({})", format_bytes(len)),
             app.to_owned(),
