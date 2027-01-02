@@ -36,6 +36,11 @@ impl Hud {
     fn reload(&mut self, f: impl FnOnce(&DataSource)) {
         f(&self.ds);
         self.cv.reloadData();
+        for view in self.cv.subviews().iter() {
+            if view.isHidden() {
+                view.removeFromSuperview();
+            }
+        }
     }
 }
 
